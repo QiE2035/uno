@@ -1,5 +1,7 @@
-﻿using System;
+using System;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using Uno.UI.Xaml.Controls;
 using Windows.Foundation;
@@ -36,14 +38,90 @@ internal class X11WindowWrapper : NativeWindowWrapperBase
 		get
 		{
 			using var lockDiposable = X11Helper.XLock(_host.RootX11Window.Display);
+			var display = _host.RootX11Window.Display;
+			var window = _host.RootX11Window.Window;
+			if (TryGetUtf8WindowTitle(display, window, out var utf8Title))
+			{
+				return utf8Title;
+			}
+
 			var @out = string.Empty;
-			_ = XLib.XFetchName(_host.RootX11Window.Display, _host.RootX11Window.Window, ref @out);
+			_ = XLib.XFetchName(display, window, ref @out);
 			return @out;
 		}
 		set
 		{
 			using var lockDiposable = X11Helper.XLock(_host.RootX11Window.Display);
-			_ = XLib.XStoreName(_host.RootX11Window.Display, _host.RootX11Window.Window, value);
+			var display = _host.RootX11Window.Display;
+			var window = _host.RootX11Window.Window;
+			var bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+			var utf8String = X11Helper.GetAtom(display, "UTF8_STRING");
+
+			// EWMH clients (KWin, Mutter, ...) read the window caption from _NET_WM_NAME as UTF-8.
+			// XStoreName writes the title to WM_NAME as a STRING property, which leaves non-Latin
+			// titles garbled in those window managers.
+			_ = XLib.XChangeProperty(
+				display,
+				window,
+				X11Helper.GetAtom(display, "_NET_WM_NAME"),
+				utf8String,
+				8,
+				PropertyMode.Replace,
+				bytes,
+				bytes.Length);
+
+			// ICCCM fallback for older clients that do not know _NET_WM_NAME.
+			_ = XLib.XChangeProperty(
+				display,
+				window,
+				X11Helper.GetAtom(display, "WM_NAME"),
+				utf8String,
+				8,
+				PropertyMode.Replace,
+				bytes,
+				bytes.Length);
+			_ = XLib.XFlush(display);
+		}
+	}
+
+	private static bool TryGetUtf8WindowTitle(IntPtr display, IntPtr window, out string title)
+	{
+		title = string.Empty;
+		if (XLib.XGetWindowProperty(
+			display,
+			window,
+			X11Helper.GetAtom(display, "_NET_WM_NAME"),
+			IntPtr.Zero,
+			X11Helper.LONG_LENGTH,
+			false,
+			X11Helper.AnyPropertyType,
+			out _,
+			out var actualFormat,
+			out var nitems,
+			out _,
+			out var prop) != X11Helper.Success)
+		{
+			return false;
+		}
+
+		try
+		{
+			if (actualFormat != 8 || nitems == IntPtr.Zero || prop == IntPtr.Zero)
+			{
+				return false;
+			}
+
+			var bytes = new byte[(int)nitems];
+			Marshal.Copy(prop, bytes, 0, bytes.Length);
+			title = Encoding.UTF8.GetString(bytes);
+			return true;
+		}
+		finally
+		{
+			if (prop != IntPtr.Zero)
+			{
+				_ = XLib.XFree(prop);
+			}
 		}
 	}
 
@@ -112,6 +190,9 @@ internal class X11WindowWrapper : NativeWindowWrapperBase
 		using var lockDiposable2 = X11Helper.XLock(_host.TopX11Window.Display);
 		_ = XLib.XMapWindow(_host.RootX11Window.Display, _host.RootX11Window.Window);
 		_ = XLib.XMapWindow(_host.TopX11Window.Display, _host.TopX11Window.Window);
+		// Mapping the content window puts it above native children that were attached while the
+		// window was hidden (for example a WebView). Raise those children again after mapping.
+		_host.RaiseAttachedSubWindows();
 	}
 
 	protected override IDisposable ApplyOverlappedPresenter(OverlappedPresenter presenter)
