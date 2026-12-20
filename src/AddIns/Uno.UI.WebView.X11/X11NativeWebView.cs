@@ -468,6 +468,12 @@ public partial class X11NativeWebView : INativeWebView, ISupportsWebViewEnvironm
 		var str = JsValueToString(value);
 		result.Dispose();
 
+		if (TryHandleNativeResourceRequest(str))
+		{
+			// A bridged fetch request is the provider's own traffic, not a message for the page's host.
+			return;
+		}
+
 		if (TryHandleResponseCapture(str))
 		{
 			// A captured response is the provider's own traffic, not a message for the page's host.

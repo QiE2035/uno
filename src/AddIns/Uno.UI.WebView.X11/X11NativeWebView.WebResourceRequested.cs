@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -8,6 +9,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Web.WebView2.Core;
@@ -24,9 +26,11 @@ namespace Uno.UI.WebView.X11;
 /// <c>WebResourceRequested</c> for the X11 backend.
 /// WebKitGTK cannot replace a response body: <c>WebKitResponsePolicyDecision</c> only allows, ignores or
 /// downloads the request, and a custom URI scheme only covers non-http schemes. What it can do is answer a
-/// request we hand it, so this backend runs a loopback HTTP endpoint of its own: a filtered navigation is
-/// rewritten to that endpoint, every request arriving there is raised as <c>WebResourceRequested</c>, and a
-/// request nobody answers is proxied to the original URL unchanged.
+/// request we hand it. A filtered navigation is therefore rewritten to a loopback HTTP endpoint of our
+/// own, and every request arriving there is raised as <c>WebResourceRequested</c>; a request nobody answers
+/// is proxied to the original URL unchanged. A page fetch covered by a filter uses the script-message
+/// bridge instead, because WebKitGTK blocks https pages from fetching http loopback endpoints as mixed
+/// content; that bridge raises the same event and delivers the response back to the page.
 /// </summary>
 public partial class X11NativeWebView : ISupportsWebResourceRequested
 {
@@ -36,9 +40,10 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 	private static readonly HttpClient ProxyClient = new(new SocketsHttpHandler { AllowAutoRedirect = true, AutomaticDecompression = DecompressionMethods.All });
 
 	private readonly List<WebResourceFilter> _webResourceFilters = [];
-	private readonly Dictionary<string, bool> _interceptedHosts = new(StringComparer.OrdinalIgnoreCase);
+	private readonly ConcurrentDictionary<string, bool> _interceptedHosts = new(StringComparer.OrdinalIgnoreCase);
 	private InterceptServer? _interceptServer;
-	private bool _raisingWebResourceRequested;
+	private WebKit.UserScript? _webResourceInterceptUserScript;
+	private readonly SemaphoreSlim _webResourceRequestGate = new(1, 1);
 
 	public event EventHandler<CoreWebView2WebResourceRequestedEventArgs>? WebResourceRequested;
 
@@ -52,7 +57,17 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 			_webResourceFilters.Add(new WebResourceFilter(uri, resourceContext, requestSourceKinds));
 		}
 
+		// A page's own fetch to a filtered origin is routed through the provider's script-message
+		// bridge (see BuildWebResourceInterceptScript). Remember the original scheme for navigations
+		// that still go through the loopback endpoint.
+		if (Uri.TryCreate(uri, UriKind.Absolute, out var filterUri)
+			&& (filterUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) || filterUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)))
+		{
+			_interceptedHosts[filterUri.Host] = filterUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase);
+		}
+
 		_interceptServer ??= InterceptServer.Start(this);
+		UpdateWebResourceInterceptScript();
 	}
 
 	public void RemoveWebResourceRequestedFilter(
@@ -64,6 +79,196 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 		{
 			_webResourceFilters.RemoveAll(f => f.Matches(uri, resourceContext, requestSourceKinds));
 		}
+		UpdateWebResourceInterceptScript();
+	}
+
+	/// <summary>
+	/// Installs the document-start shim that relays page fetch requests covered by a filter through the
+	/// script-message bridge to the <c>WebResourceRequested</c> handler. A filtered resource requested by
+	/// page script never goes through <see cref="ProcessNavigation(Uri)"/>, so without this the handler
+	/// never sees it.
+	/// </summary>
+	private void UpdateWebResourceInterceptScript()
+	{
+		string[] patterns;
+		lock (_webResourceFilters)
+		{
+			patterns = _webResourceFilters.Select(f => f.Uri).ToArray();
+		}
+
+		var source = BuildWebResourceInterceptScript(patterns);
+
+		RunOnGtkThread(() =>
+		{
+			if (_webResourceInterceptUserScript is { } previous)
+			{
+				_webview.UserContentManager.RemoveScript(previous);
+				_webResourceInterceptUserScript = null;
+			}
+
+			if (patterns.Length > 0)
+			{
+				var script = new WebKit.UserScript(source, WebKit.UserContentInjectedFrames.AllFrames, WebKit.UserScriptInjectionTime.Start, null, null);
+				_webview.UserContentManager.AddScript(script);
+				_webResourceInterceptUserScript = script;
+			}
+
+			// Filters can be added or removed after a document is loaded; update that document too.
+			try
+			{
+				_webview.RunJavascript(source);
+			}
+			catch (Exception ex)
+			{
+				if (this.Log().IsEnabled(LogLevel.Warning))
+				{
+					this.Log().Warn($"Unable to update the WebResourceRequested shim in the current document: {ex.Message}");
+				}
+			}
+		});
+	}
+
+	private static string BuildWebResourceInterceptScript(string[] patterns)
+	{
+		var patternsJson = JsonSerializer.Serialize(patterns);
+		return """
+			(function () {
+				var cfg = window.__unoWebResourceIntercept = window.__unoWebResourceIntercept || {};
+				cfg.patterns = __PATTERNS__;
+
+				function matches(pattern, url) {
+					if (!pattern) { return true; }
+					var segments = pattern.split('*');
+					var index = 0;
+					for (var i = 0; i < segments.length; i++) {
+						var segment = segments[i];
+						if (segment.length === 0) { continue; }
+						var found = url.toLowerCase().indexOf(segment.toLowerCase(), index);
+						if (found < 0) { return false; }
+						index = found + segment.length;
+					}
+					return true;
+				}
+
+				function isIntercepted(raw) {
+					var c = window.__unoWebResourceIntercept;
+					if (!c || !c.patterns || !c.patterns.length) { return false; }
+					var absolute;
+					try { absolute = new URL(String(raw), document.baseURI).href; } catch (e) { return false; }
+					var parsed;
+					try { parsed = new URL(absolute); } catch (e) { return false; }
+					if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') { return false; }
+					for (var i = 0; i < c.patterns.length; i++) {
+						if (matches(c.patterns[i], absolute)) { return true; }
+					}
+					return false;
+				}
+
+				function resolveUrl(input) {
+					try {
+						if (typeof input === 'string') { return new URL(input, document.baseURI).href; }
+						if (typeof URL !== 'undefined' && input instanceof URL) { return input.href; }
+						if (input && typeof input.url === 'string') { return input.url; }
+					} catch (e) { }
+					return null;
+				}
+
+				if (window.__unoWebResourceBridgeInstalled) { return; }
+				window.__unoWebResourceBridgeInstalled = true;
+
+				function bytesToBase64(bytes) {
+					var binary = '';
+					var chunk = 0x8000;
+					for (var i = 0; i < bytes.length; i += chunk) {
+						binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+					}
+					return btoa(binary);
+				}
+
+				function base64ToBytes(text) {
+					var binary = atob(text);
+					var bytes = new Uint8Array(binary.length);
+					for (var i = 0; i < binary.length; i++) { bytes[i] = binary.charCodeAt(i); }
+					return bytes;
+				}
+
+				var pending = Object.create(null);
+				var nextId = 1;
+
+				window.__unoWebResourceBridgeDispatch = function (message) {
+					if (!message || message.kind !== '__uno_resource_response') { return; }
+					var entry = pending[message.id];
+					if (!entry) { return; }
+					delete pending[message.id];
+					if (message.error) {
+						entry.reject(new TypeError('Failed to fetch'));
+						return;
+					}
+					try {
+						var headers = new Headers();
+						(message.headers || []).forEach(function (header) {
+							try { headers.append(header[0], header[1]); } catch (e) { }
+						});
+						var status = message.status || 200;
+						var body = null;
+						if (status !== 204 && status !== 205 && status !== 304) {
+							body = base64ToBytes(message.body || '');
+						}
+						entry.resolve(new Response(body, {
+							status: status,
+							statusText: message.statusText || '',
+							headers: headers
+						}));
+					} catch (e) {
+						entry.reject(new TypeError('Failed to fetch'));
+					}
+				};
+
+				var nativeFetch = window.fetch;
+				if (nativeFetch) {
+					window.fetch = function (input, init) {
+						var resolved = resolveUrl(input);
+						if (!resolved || !isIntercepted(resolved)) {
+							return nativeFetch.call(this, input, init);
+						}
+						if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.unoWebView) {
+							return nativeFetch.call(this, input, init);
+						}
+
+						var request;
+						try {
+							request = new Request(input, init);
+						} catch (e) {
+							return nativeFetch.call(this, input, init);
+						}
+
+						var method = request.method;
+						var headers = [];
+						request.headers.forEach(function (value, name) { headers.push([name, value]); });
+						return request.arrayBuffer().then(function (buffer) {
+							var body = bytesToBase64(new Uint8Array(buffer));
+							return new Promise(function (resolve, reject) {
+								var id = nextId++;
+								pending[id] = { resolve: resolve, reject: reject };
+								try {
+									window.webkit.messageHandlers.unoWebView.postMessage(JSON.stringify({
+										kind: '__uno_resource_request',
+										id: id,
+										url: request.url,
+										method: method,
+										headers: headers,
+										body: body
+									}));
+								} catch (e) {
+									delete pending[id];
+									reject(new TypeError('Failed to fetch'));
+								}
+							});
+						});
+					};
+				}
+			})();
+			""".Replace("__PATTERNS__", patternsJson);
 	}
 
 	/// <summary>
@@ -134,7 +339,10 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 
 		if (MatchesFilter(originalUri.AbsoluteUri, WebResourceContextHelper.DetermineResourceContext(originalUri.AbsoluteUri)))
 		{
-			var response = await RaiseWebResourceRequestedAsync(context, originalUri, token);
+			var body = await ReadRequestBodyAsync(context.Request, token).ConfigureAwait(false);
+			var headers = ReadRequestHeaders(context.Request);
+			var request = new InterceptedRequest(originalUri, context.Request.HttpMethod, headers, body);
+			var response = await RaiseWebResourceRequestedAsync(request, token);
 			if (this.Log().IsEnabled(LogLevel.Trace))
 			{
 				this.Log().Trace($"[webres] answered {originalUri}: {(response is null ? "the app left it to the network" : "content supplied by the app")}");
@@ -157,36 +365,72 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 		}
 	}
 
-	private async Task<NativeWebResourceResponse?> RaiseWebResourceRequestedAsync(HttpListenerContext context, Uri originalUri, CancellationToken token)
+	private async Task<NativeWebResourceResponse?> RaiseWebResourceRequestedAsync(InterceptedRequest request, CancellationToken token)
 	{
-		if (WebResourceRequested is not { } handler || _raisingWebResourceRequested)
+		if (WebResourceRequested is not { } handler)
 		{
 			return null;
 		}
 
-		var args = new InterceptedArgs(new InterceptedRequest(originalUri, context.Request));
-		_raisingWebResourceRequested = true;
+		// Concurrent subresource requests are common (fetch + progress + timer). The handler and its
+		// deferral are serialized so a request never observes another request's in-flight state.
+		await _webResourceRequestGate.WaitAsync(token).ConfigureAwait(false);
 		try
 		{
-			// The handler runs on the thread that serves the request; the loopback endpoint is not the UI
-			// thread, so a handler that needs the UI has to marshal (same as any other background callback).
-			handler(this, new CoreWebView2WebResourceRequestedEventArgs(args));
-		}
-		catch (Exception ex)
-		{
-			if (this.Log().IsEnabled(LogLevel.Error))
+			var args = new InterceptedArgs(request);
+			try
 			{
-				this.Log().Error($"WebResourceRequested handler failed for {originalUri}", ex);
+				// The handler runs on the thread that serves the request; neither the loopback endpoint
+				// nor the script-message bridge is the UI thread, so a handler that needs the UI has to
+				// marshal (same as any other background callback).
+				handler(this, new CoreWebView2WebResourceRequestedEventArgs(args));
 			}
-			return null;
+			catch (Exception ex)
+			{
+				if (this.Log().IsEnabled(LogLevel.Error))
+				{
+					this.Log().Error($"WebResourceRequested handler failed for {request.Uri}", ex);
+				}
+				return null;
+			}
+
+			await args.WaitForCompletionAsync(token).ConfigureAwait(false);
+			return args.Response as NativeWebResourceResponse;
 		}
 		finally
 		{
-			_raisingWebResourceRequested = false;
+			_webResourceRequestGate.Release();
+		}
+	}
+
+	private static async Task<byte[]> ReadRequestBodyAsync(HttpListenerRequest request, CancellationToken token)
+	{
+		if (!request.HasEntityBody)
+		{
+			return [];
 		}
 
-		await args.WaitForCompletionAsync(token);
-		return args.Response as NativeWebResourceResponse;
+		using var buffer = new MemoryStream();
+		await request.InputStream.CopyToAsync(buffer, token).ConfigureAwait(false);
+		return buffer.ToArray();
+	}
+
+	private static List<KeyValuePair<string, string>> ReadRequestHeaders(HttpListenerRequest request)
+	{
+		var headers = new List<KeyValuePair<string, string>>();
+		foreach (var name in request.Headers.AllKeys)
+		{
+			if (string.IsNullOrEmpty(name))
+			{
+				continue;
+			}
+
+			foreach (var value in request.Headers.GetValues(name) ?? [])
+			{
+				headers.Add(new KeyValuePair<string, string>(name, value));
+			}
+		}
+		return headers;
 	}
 
 	private static async Task WriteAsync(HttpListenerContext context, NativeWebResourceResponse response, CancellationToken token)
@@ -246,6 +490,241 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 		{
 			// A restricted header; the response is still readable for simple requests.
 		}
+	}
+
+	private const string NativeResourceRequestKind = "__uno_resource_request";
+	private const string NativeResourceResponseKind = "__uno_resource_response";
+
+	/// <summary>
+	/// Handles a page fetch(<c>https://filtered-host/...</c>) relayed by the document-start shim.
+	/// WebKitGTK blocks an https page from fetching an http loopback endpoint as mixed content, so
+	/// filtered page-initiated subresources are carried over the script-message channel instead.
+	/// </summary>
+	private bool TryHandleNativeResourceRequest(string payload)
+	{
+		if (!payload.Contains(NativeResourceRequestKind, StringComparison.Ordinal))
+		{
+			return false;
+		}
+
+		try
+		{
+			using var document = JsonDocument.Parse(payload);
+			var root = document.RootElement;
+			if (root.ValueKind == JsonValueKind.String)
+			{
+				using var inner = JsonDocument.Parse(root.GetString() ?? "{}");
+				root = inner.RootElement.Clone();
+			}
+
+			if (root.ValueKind != JsonValueKind.Object
+				|| !root.TryGetProperty("kind", out var kind)
+				|| kind.GetString() != NativeResourceRequestKind)
+			{
+				return false;
+			}
+
+			var id = root.GetProperty("id").GetInt32();
+			var url = root.GetProperty("url").GetString() ?? string.Empty;
+			var method = root.TryGetProperty("method", out var methodElement) ? methodElement.GetString() ?? "GET" : "GET";
+			var headers = new List<KeyValuePair<string, string>>();
+			if (root.TryGetProperty("headers", out var headersElement) && headersElement.ValueKind == JsonValueKind.Array)
+			{
+				foreach (var header in headersElement.EnumerateArray())
+				{
+					if (header.ValueKind == JsonValueKind.Array && header.GetArrayLength() >= 2)
+					{
+						var name = header[0].GetString();
+						var value = header[1].GetString() ?? string.Empty;
+						if (!string.IsNullOrEmpty(name))
+						{
+							headers.Add(new KeyValuePair<string, string>(name, value));
+						}
+					}
+				}
+			}
+
+			var body = Array.Empty<byte>();
+			if (root.TryGetProperty("body", out var bodyElement) && bodyElement.ValueKind == JsonValueKind.String)
+			{
+				var text = bodyElement.GetString();
+				if (!string.IsNullOrEmpty(text))
+				{
+					body = Convert.FromBase64String(text);
+				}
+			}
+
+			var request = new NativeResourceRequest(id, url, method, headers, body);
+			_ = Task.Run(() => ServeNativeResourceRequestAsync(request));
+		}
+		catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)
+		{
+			if (this.Log().IsEnabled(LogLevel.Warning))
+			{
+				this.Log().Warn("Couldn't decode a bridged WebResourceRequested request.", e);
+			}
+		}
+
+		return true;
+	}
+
+	private async Task ServeNativeResourceRequestAsync(NativeResourceRequest request)
+	{
+		try
+		{
+			if (!Uri.TryCreate(request.Url, UriKind.Absolute, out var uri))
+			{
+				SendNativeResourceError(request.Id, "Invalid URL");
+				return;
+			}
+
+			NativeResourceResult? result = null;
+			if (MatchesFilter(uri.AbsoluteUri, WebResourceContextHelper.DetermineResourceContext(uri.AbsoluteUri)))
+			{
+				var intercepted = new InterceptedRequest(uri, request.Method, request.Headers, request.Body);
+				var response = await RaiseWebResourceRequestedAsync(intercepted, CancellationToken.None);
+				if (response is not null)
+				{
+					result = await ReadNativeResourceResponseAsync(response);
+				}
+			}
+
+			// A request that the app leaves unanswered keeps the same semantics as WebView2: it goes
+			// to the network unchanged.
+			result ??= await ProxyNativeResourceAsync(uri, request);
+			SendNativeResourceResult(request.Id, result);
+		}
+		catch (Exception ex)
+		{
+			if (this.Log().IsEnabled(LogLevel.Error))
+			{
+				this.Log().Error($"Bridged WebResourceRequested request failed for {request.Url}", ex);
+			}
+			SendNativeResourceError(request.Id, ex.Message);
+		}
+	}
+
+	private static async Task<NativeResourceResult> ReadNativeResourceResponseAsync(NativeWebResourceResponse response)
+	{
+		var body = Array.Empty<byte>();
+		if (response.Content is not null)
+		{
+			await using var stream = response.Content.AsStreamForRead();
+			using var buffer = new MemoryStream();
+			await stream.CopyToAsync(buffer).ConfigureAwait(false);
+			body = buffer.ToArray();
+		}
+
+		var headers = new List<string[]>();
+		foreach (var header in response.Headers)
+		{
+			headers.Add([header.Key, header.Value]);
+		}
+
+		return new NativeResourceResult(response.StatusCode, response.ReasonPhrase ?? string.Empty, headers, body);
+	}
+
+	private async Task<NativeResourceResult> ProxyNativeResourceAsync(Uri originalUri, NativeResourceRequest request)
+	{
+		if (request.Method.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase)
+			&& request.Headers.Any(h => h.Key.Equals("Access-Control-Request-Method", StringComparison.OrdinalIgnoreCase)))
+		{
+			return new NativeResourceResult(204, "No Content", [], []);
+		}
+
+		try
+		{
+			using var message = new HttpRequestMessage(new HttpMethod(request.Method), originalUri);
+			foreach (var header in request.Headers)
+			{
+				if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)
+					|| header.Key.Equals("Origin", StringComparison.OrdinalIgnoreCase)
+					|| header.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase)
+					|| header.Key.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase)
+					|| header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+				{
+					continue;
+				}
+
+				if (!message.Headers.TryAddWithoutValidation(header.Key, header.Value) && message.Content is not null)
+				{
+					message.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+				}
+			}
+
+			if (request.Body.Length > 0)
+			{
+				message.Content = new ByteArrayContent(request.Body);
+				foreach (var header in request.Headers)
+				{
+					if (!header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
+						&& !message.Headers.Contains(header.Key)
+						&& !header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)
+						&& !header.Key.Equals("Origin", StringComparison.OrdinalIgnoreCase)
+						&& !header.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase)
+						&& !header.Key.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))
+					{
+						message.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+					}
+				}
+			}
+
+			message.Headers.TryAddWithoutValidation("Referer", originalUri.GetLeftPart(UriPartial.Authority) + "/");
+			message.Headers.TryAddWithoutValidation("Origin", originalUri.GetLeftPart(UriPartial.Authority));
+			using var upstream = await ProxyClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+			var body = await upstream.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+			var headers = new List<string[]>();
+			foreach (var header in upstream.Headers.Concat(upstream.Content.Headers))
+			{
+				headers.Add([header.Key, string.Join(",", header.Value)]);
+			}
+			return new NativeResourceResult((int)upstream.StatusCode, upstream.ReasonPhrase ?? string.Empty, headers, body);
+		}
+		catch (Exception ex)
+		{
+			if (this.Log().IsEnabled(LogLevel.Warning))
+			{
+				this.Log().Warn($"proxying bridged {originalUri} failed: {ex.Message}");
+			}
+			return new NativeResourceResult(502, "Bad Gateway", [], []);
+		}
+	}
+
+	private void SendNativeResourceResult(int id, NativeResourceResult result)
+		=> SendNativeResourceMessage(JsonSerializer.Serialize(new
+		{
+			kind = NativeResourceResponseKind,
+			id,
+			status = result.StatusCode,
+			statusText = result.ReasonPhrase,
+			headers = result.Headers,
+			body = Convert.ToBase64String(result.Body),
+		}));
+
+	private void SendNativeResourceError(int id, string message)
+		=> SendNativeResourceMessage(JsonSerializer.Serialize(new
+		{
+			kind = NativeResourceResponseKind,
+			id,
+			error = message,
+		}));
+
+	private void SendNativeResourceMessage(string payload)
+	{
+		RunOnGtkThread(() =>
+		{
+			try
+			{
+				_webview.RunJavascript($"window.__unoWebResourceBridgeDispatch && window.__unoWebResourceBridgeDispatch({payload});");
+			}
+			catch (Exception ex)
+			{
+				if (this.Log().IsEnabled(LogLevel.Warning))
+				{
+					this.Log().Warn($"Unable to deliver a bridged WebResourceRequested response: {ex.Message}");
+				}
+			}
+		});
 	}
 
 	private static async Task ProxyAsync(HttpListenerContext context, Uri originalUri, CancellationToken token)
@@ -427,47 +906,52 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 		}
 	}
 
-	/// <summary>The request as the app sees it; the loopback context supplies method and headers.</summary>
-	private sealed class InterceptedRequest(Uri uri, HttpListenerRequest request) : INativeWebResourceRequest
+	private sealed record NativeResourceRequest(int Id, string Url, string Method, List<KeyValuePair<string, string>> Headers, byte[] Body);
+
+	private sealed record NativeResourceResult(int StatusCode, string ReasonPhrase, List<string[]> Headers, byte[] Body);
+
+	/// <summary>The request as the app sees it; either the loopback context or the script-message bridge supplies it.</summary>
+	private sealed class InterceptedRequest : INativeWebResourceRequest
 	{
-		public string Uri { get; set; } = uri.AbsoluteUri;
-
-		public string Method { get; set; } = request.HttpMethod;
-
-		public IRandomAccessStream Content { get; set; } = new MemoryStream().AsRandomAccessStream();
-
-		public INativeHttpRequestHeaders Headers { get; } = new InterceptedHeaders(request);
-	}
-
-	private sealed class InterceptedHeaders(HttpListenerRequest request) : INativeHttpRequestHeaders
-	{
-		public string GetHeader(string name) => request.Headers[name] ?? string.Empty;
-
-		public INativeHttpHeadersCollectionIterator GetHeaders(string name)
+		public InterceptedRequest(Uri uri, string method, IEnumerable<KeyValuePair<string, string>> headers, byte[] content)
 		{
-			var values = request.Headers.GetValues(name) ?? [];
-			return new InterceptedHeaderIterator(values);
+			Uri = uri.AbsoluteUri;
+			Method = method;
+			Content = new MemoryStream(content, writable: false).AsRandomAccessStream();
+			Headers = new InterceptedHeaders(headers);
 		}
 
-		public bool Contains(string name) => request.Headers[name] is not null;
+		public string Uri { get; set; }
+
+		public string Method { get; set; }
+
+		public IRandomAccessStream Content { get; set; }
+
+		public INativeHttpRequestHeaders Headers { get; }
+	}
+
+	private sealed class InterceptedHeaders : INativeHttpRequestHeaders
+	{
+		private readonly List<KeyValuePair<string, string>> _headers;
+
+		public InterceptedHeaders(IEnumerable<KeyValuePair<string, string>> headers)
+		{
+			_headers = [.. headers];
+		}
+
+		public string GetHeader(string name)
+			=> string.Join(", ", _headers.Where(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value));
+
+		public INativeHttpHeadersCollectionIterator GetHeaders(string name)
+			=> new InterceptedHeaderIterator(_headers.Where(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(h => h.Value).ToArray());
+
+		public bool Contains(string name) => _headers.Any(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
 
 		public void SetHeader(string name, string value) => throw new NotSupportedException("A served request cannot be rewritten.");
 
 		public void RemoveHeader(string name) => throw new NotSupportedException("A served request cannot be rewritten.");
 
-		public IEnumerator<KeyValuePair<string, string>> GetEnumerator()
-		{
-			foreach (var headerName in request.Headers.AllKeys)
-			{
-				if (!string.IsNullOrEmpty(headerName))
-				{
-					foreach (var value in request.Headers.GetValues(headerName) ?? [])
-					{
-						yield return new KeyValuePair<string, string>(headerName, value);
-					}
-				}
-			}
-		}
+		public IEnumerator<KeyValuePair<string, string>> GetEnumerator() => _headers.GetEnumerator();
 
 		System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 	}
