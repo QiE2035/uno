@@ -467,6 +467,10 @@ public partial class X11NativeWebView : INativeWebView, ISupportsWebViewEnvironm
 		var value = result.JsValue;
 		var str = JsValueToString(value);
 		result.Dispose();
+		// The result owns the JS value; disposing it frees the native value, so the
+		// wrapper's finalizer must not unref it again. Do this before any early
+		// return path (bridged/captured provider traffic).
+		GC.SuppressFinalize(value);
 
 		if (TryHandleNativeResourceRequest(str))
 		{
@@ -480,7 +484,6 @@ public partial class X11NativeWebView : INativeWebView, ISupportsWebViewEnvironm
 			return;
 		}
 
-		GC.SuppressFinalize(value); // see comments in ExecuteScriptAsync
 		_presenter.DispatcherQueue.TryEnqueue(() =>
 		{
 			_coreWebView.RaiseWebMessageReceived(str);
