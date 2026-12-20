@@ -50,7 +50,10 @@ internal partial class X11NativeElementHostingExtension : ContentPresenter.INati
 
 			host.AttachSubWindow(nativeWindow.WindowId);
 			_ = XLib.XMapWindow(Display, nativeWindow.WindowId);
-			_ = X11Helper.XRaiseWindow(Display, host.TopX11Window.Window);
+			// Native children share the application window with the content window. Keep the
+			// native element above the content window so it is visible instead of being covered.
+			_ = XLib.XRaiseWindow(Display, nativeWindow.WindowId);
+			_ = XLib.XFlush(Display);
 			host.RegisterInputFromNativeSubwindow(nativeWindow.WindowId);
 
 			HideWindowFromTaskBar(nativeWindow);
@@ -135,6 +138,7 @@ internal partial class X11NativeElementHostingExtension : ContentPresenter.INati
 		{
 			using var lockDiposable = X11Helper.XLock(Display);
 			host.UnregisterInputFromNativeSubwindow(nativeWindow.WindowId);
+			host.DetachSubWindow(nativeWindow.WindowId);
 			_ = XLib.XQueryTree(Display, nativeWindow.WindowId, out IntPtr root, out _, out var children, out _);
 			_ = XLib.XFree(children);
 			_ = X11Helper.XReparentWindow(Display, nativeWindow.WindowId, root, 0, 0);

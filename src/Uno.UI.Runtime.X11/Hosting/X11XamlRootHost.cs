@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Uno.UI.Composition.Drawing;
@@ -83,6 +83,7 @@ internal partial class X11XamlRootHost : IXamlRootHost, IAccessibilityOwner
 
 	private X11Window? _x11Window;
 	private X11Window? _x11TopWindow;
+	private readonly List<IntPtr> _attachedSubWindows = [];
 	private IX11Renderer? _renderer;
 	private X11Accessibility? _accessibility;
 	// This window's negotiated backend, read by its CompositionTarget when it first needs one.
@@ -807,6 +808,10 @@ internal partial class X11XamlRootHost : IXamlRootHost, IAccessibilityOwner
 		_ = X11Helper.XChangeWindowAttributes(RootX11Window.Display, window, (IntPtr)SetWindowValuemask.OverrideRedirect, &attributes);
 
 		_ = X11Helper.XReparentWindow(RootX11Window.Display, window, RootX11Window.Window, 0, 0);
+		if (!_attachedSubWindows.Contains(window))
+		{
+			_attachedSubWindows.Add(window);
+		}
 		_ = XLib.XFlush(RootX11Window.Display);
 		XLib.XSync(RootX11Window.Display, false); // XSync is necessary after XReparent for unknown reasons
 
@@ -820,6 +825,26 @@ internal partial class X11XamlRootHost : IXamlRootHost, IAccessibilityOwner
 				this.Log().Warn($"Failed to reparent window 0x{window.ToString("X", CultureInfo.InvariantCulture)} into the application window; it is parented by 0x{parent.ToString("X", CultureInfo.InvariantCulture)} instead, likely a window manager managing it as a toplevel. The native element will likely not be visible.");
 			}
 		}
+	}
+
+	public void DetachSubWindow(IntPtr window)
+	{
+		using var lockDisposable = X11Helper.XLock(RootX11Window.Display);
+		_attachedSubWindows.Remove(window);
+	}
+
+	/// <summary>
+	/// Raises native child windows (for example WebView) above the content window. Mapping or
+	/// restacking the content window can otherwise hide them until something raises them again.
+	/// </summary>
+	public void RaiseAttachedSubWindows()
+	{
+		using var lockDisposable = X11Helper.XLock(RootX11Window.Display);
+		foreach (var window in _attachedSubWindows)
+		{
+			_ = XLib.XRaiseWindow(RootX11Window.Display, window);
+		}
+		_ = XLib.XFlush(RootX11Window.Display);
 	}
 
 	private void SynchronizedShutDown(X11Window x11Window)
