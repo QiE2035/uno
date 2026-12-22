@@ -267,6 +267,271 @@ public partial class X11NativeWebView : ISupportsWebResourceRequested
 						});
 					};
 				}
+
+				// WebKitGTK doesn't route XMLHttpRequest through WebResourceRequested, so filtered
+				// page XHRs would otherwise go to the network instead of the app's handler. Bridge
+				// them through the same fetching path as fetch(), keeping the native XHR object
+				// (event listeners, responseType and withCredentials continue to work).
+				var nativeOpen = XMLHttpRequest.prototype.open;
+				var nativeSend = XMLHttpRequest.prototype.send;
+				var nativeAbort = XMLHttpRequest.prototype.abort;
+				var nativeSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
+				var nativeGetAllResponseHeaders = XMLHttpRequest.prototype.getAllResponseHeaders;
+				var nativeGetResponseHeader = XMLHttpRequest.prototype.getResponseHeader;
+				var nativeOverrideMimeType = XMLHttpRequest.prototype.overrideMimeType;
+
+				function fireXhrEvent(xhr, type, loaded, total) {
+					try {
+						var event;
+						if (type === 'readystatechange') {
+							event = new Event('readystatechange');
+						} else if (typeof ProgressEvent === 'function') {
+							event = new ProgressEvent(type, {
+								lengthComputable: typeof total === 'number' && total > 0,
+								loaded: loaded || 0,
+								total: total || 0
+							});
+						} else {
+							event = new Event(type);
+						}
+						xhr.dispatchEvent(event);
+					} catch (e) { }
+				}
+
+				function clearXhrOverrides(xhr) {
+					try {
+						delete xhr.readyState;
+						delete xhr.status;
+						delete xhr.statusText;
+						delete xhr.responseURL;
+						delete xhr.responseText;
+						delete xhr.response;
+						delete xhr.responseXML;
+					} catch (e) { }
+				}
+
+				function installXhrOverrides(xhr) {
+					Object.defineProperty(xhr, 'readyState', { configurable: true, get: function () { return xhr.__unoXhr.readyState; } });
+					Object.defineProperty(xhr, 'status', { configurable: true, get: function () { return xhr.__unoXhr.status; } });
+					Object.defineProperty(xhr, 'statusText', { configurable: true, get: function () { return xhr.__unoXhr.statusText; } });
+					Object.defineProperty(xhr, 'responseURL', { configurable: true, get: function () { return xhr.__unoXhr.responseURL; } });
+					Object.defineProperty(xhr, 'responseText', { configurable: true, get: function () { return xhr.__unoXhr.responseText; } });
+					Object.defineProperty(xhr, 'response', { configurable: true, get: function () { return xhr.__unoXhr.response; } });
+					Object.defineProperty(xhr, 'responseXML', { configurable: true, get: function () { return null; } });
+				}
+
+				function serializeXhrHeaders(headers) {
+					var lines = [];
+					headers.forEach(function (value, name) { lines.push(name + ': ' + value); });
+					return lines.join('\r\n');
+				}
+
+				XMLHttpRequest.prototype.open = function (method, url, async, user, password) {
+					var previous = this.__unoXhr;
+					if (previous) {
+						previous.aborted = true;
+						previous.done = true;
+						if (previous.timer) { clearTimeout(previous.timer); previous.timer = 0; }
+					}
+					this.__unoXhr = null;
+					clearXhrOverrides(this);
+
+					var resolved = resolveUrl(url);
+					var intercepted = resolved
+						&& isIntercepted(resolved)
+						&& (async === undefined || async !== false)
+						&& window.webkit
+						&& window.webkit.messageHandlers
+						&& window.webkit.messageHandlers.unoWebView;
+					if (!intercepted) {
+						return nativeOpen.apply(this, arguments);
+					}
+
+					this.__unoXhr = {
+						method: String(method || 'GET').toUpperCase(),
+						url: resolved,
+						headers: [],
+						responseHeaders: '',
+						status: 0,
+						statusText: '',
+						readyState: 1,
+						responseURL: '',
+						responseText: '',
+						response: null,
+						done: false,
+						aborted: false,
+						timer: 0,
+						controller: null
+					};
+					installXhrOverrides(this);
+					fireXhrEvent(this, 'readystatechange');
+				};
+
+				XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+					var s = this.__unoXhr;
+					if (!s) {
+						return nativeSetRequestHeader.apply(this, arguments);
+					}
+					if (s.readyState !== 1 || s.done) {
+						throw new DOMException("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+					}
+					var key = String(name);
+					var text = String(value);
+					for (var i = 0; i < s.headers.length; i++) {
+						if (s.headers[i][0].toLowerCase() === key.toLowerCase()) {
+							s.headers[i][1] += ', ' + text;
+							return;
+						}
+					}
+					s.headers.push([key, text]);
+				};
+
+				XMLHttpRequest.prototype.send = function (body) {
+					var s = this.__unoXhr;
+					if (!s) {
+						return nativeSend.apply(this, arguments);
+					}
+					if (s.readyState !== 1 || s.done) {
+						throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+					}
+					var xhr = this;
+					fireXhrEvent(xhr, 'loadstart');
+					if (typeof AbortController === 'function') {
+						s.controller = new AbortController();
+					}
+					var init = { method: s.method, headers: s.headers };
+					if (s.controller) {
+						init.signal = s.controller.signal;
+					}
+					if (body !== undefined && body !== null && s.method !== 'GET' && s.method !== 'HEAD') {
+						init.body = body;
+					}
+					if (xhr.withCredentials) {
+						init.credentials = 'include';
+					}
+					if (xhr.timeout > 0) {
+						s.timer = setTimeout(function () {
+							if (s.done) { return; }
+							s.aborted = true;
+							s.done = true;
+							s.readyState = 4;
+							s.status = 0;
+							if (s.controller) { try { s.controller.abort(); } catch (e) { } }
+							fireXhrEvent(xhr, 'readystatechange');
+							fireXhrEvent(xhr, 'timeout');
+							fireXhrEvent(xhr, 'loadend');
+						}, xhr.timeout);
+					}
+					var finish = function (type) {
+						if (s.done) { return; }
+						s.done = true;
+						if (s.timer) { clearTimeout(s.timer); s.timer = 0; }
+						s.readyState = 4;
+						fireXhrEvent(xhr, 'readystatechange');
+						if (type) { fireXhrEvent(xhr, type); }
+						fireXhrEvent(xhr, 'loadend');
+					};
+					window.fetch(s.url, init).then(function (response) {
+						if (s.aborted || s.done) { return null; }
+						s.status = response.status;
+						s.statusText = response.statusText;
+						s.responseURL = response.url || s.url;
+						s.responseHeaders = serializeXhrHeaders(response.headers);
+						s.readyState = 3;
+						fireXhrEvent(xhr, 'readystatechange');
+						fireXhrEvent(xhr, 'progress');
+						var responseType = xhr.responseType || '';
+						if (responseType === 'arraybuffer') {
+							return response.arrayBuffer().then(function (value) {
+								if (s.aborted) { return; }
+								s.response = value;
+								s.responseText = '';
+							});
+						}
+						if (responseType === 'blob') {
+							return response.blob().then(function (value) {
+								if (s.aborted) { return; }
+								s.response = value;
+								s.responseText = '';
+							});
+						}
+						if (responseType === 'json') {
+							return response.text().then(function (text) {
+								if (s.aborted) { return; }
+								s.responseText = text;
+								try { s.response = JSON.parse(text); } catch (e) { s.response = null; }
+							});
+						}
+						return response.text().then(function (text) {
+							if (s.aborted) { return; }
+							s.responseText = text;
+							s.response = text;
+						});
+					}).then(function () {
+						if (s.aborted || s.done) { return; }
+						finish('load');
+					}).catch(function () {
+						if (s.aborted || s.done) { return; }
+						s.status = 0;
+						s.statusText = '';
+						s.responseText = '';
+						s.response = null;
+						finish('error');
+					});
+				};
+
+				XMLHttpRequest.prototype.abort = function () {
+					var s = this.__unoXhr;
+					if (!s) {
+						return nativeAbort.apply(this, arguments);
+					}
+					if (s.done) {
+						s.aborted = true;
+						return;
+					}
+					s.aborted = true;
+					if (s.controller) { try { s.controller.abort(); } catch (e) { } }
+					if (s.timer) { clearTimeout(s.timer); s.timer = 0; }
+					s.done = true;
+					s.readyState = 0;
+					s.status = 0;
+					s.statusText = '';
+					s.responseText = '';
+					s.response = null;
+					fireXhrEvent(this, 'readystatechange');
+					fireXhrEvent(this, 'abort');
+					fireXhrEvent(this, 'loadend');
+				};
+
+				XMLHttpRequest.prototype.getAllResponseHeaders = function () {
+					var s = this.__unoXhr;
+					return s ? s.responseHeaders : nativeGetAllResponseHeaders.apply(this, arguments);
+				};
+
+				XMLHttpRequest.prototype.getResponseHeader = function (name) {
+					var s = this.__unoXhr;
+					if (!s) {
+						return nativeGetResponseHeader.apply(this, arguments);
+					}
+					if (!s.responseHeaders) { return null; }
+					var wanted = String(name).toLowerCase();
+					var lines = s.responseHeaders.split('\r\n');
+					var matched = [];
+					for (var i = 0; i < lines.length; i++) {
+						var index = lines[i].indexOf(':');
+						if (index <= 0) { continue; }
+						if (lines[i].slice(0, index).trim().toLowerCase() === wanted) {
+							matched.push(lines[i].slice(index + 1).trim());
+						}
+					}
+					return matched.length ? matched.join(', ') : null;
+				};
+
+				XMLHttpRequest.prototype.overrideMimeType = function () {
+					if (!this.__unoXhr) {
+						return nativeOverrideMimeType.apply(this, arguments);
+					}
+				};
 			})();
 			""".Replace("__PATTERNS__", patternsJson);
 	}
