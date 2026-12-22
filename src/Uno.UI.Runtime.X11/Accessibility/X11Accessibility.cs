@@ -290,7 +290,7 @@ internal sealed class X11Accessibility : SkiaAccessibilityBase, AtspiServer.IWri
 
 	private void QueueTreeBuild(UIElement rootElement)
 	{
-		if (_treeBuildQueued)
+		if (IsDisposed || _treeBuildQueued)
 		{
 			return;
 		}
@@ -299,7 +299,7 @@ internal sealed class X11Accessibility : SkiaAccessibilityBase, AtspiServer.IWri
 		X11XamlRootHost.QueueAction(_host, () =>
 		{
 			_treeBuildQueued = false;
-			if (IsDisposed || _server is null)
+			if (IsDisposed || _host.Closed.IsCompleted || _server is null)
 			{
 				return;
 			}

@@ -414,6 +414,13 @@ internal partial class X11XamlRootHost : IXamlRootHost, IAccessibilityOwner
 			host._renderRequested.Set(); // wake up the render loop so it can see that it needs to exit
 			host._renderThread.Join();
 
+			// Dispose this window's accessibility before signaling Closed. Closing the window
+			// clears its content and queues accessibility work (for example tree rebuilds);
+			// the Closed continuation runs asynchronously, so without this the queued work can
+			// still build a tree for a torn-down window or route through the retiring active
+			// owner. Disposing here synchronously prevents those callbacks from touching the
+			// window after close.
+			host.DisposeAccessibility();
 			host._closed.SetResult();
 		}
 	}
