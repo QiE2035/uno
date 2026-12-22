@@ -103,14 +103,22 @@ public static partial class Launcher
 	[global::Uno.NotImplemented("__ANDROID__", "__IOS__", "__TVOS__", "__WASM__", "__SKIA__", "__NETSTD_REFERENCE__")]
 	public static global::Windows.Foundation.IAsyncOperation<bool> LaunchFolderAsync(global::Windows.Storage.IStorageFolder folder)
 	{
+#if __SKIA__
+		return global::System.WindowsRuntimeSystemExtensions.AsAsyncOperation(LaunchFolderPlatformAsync(folder, null));
+#else
 		throw global::Windows.Foundation.Metadata.ApiInformation.CreateNotImplementedException("Windows.System.Launcher", "LaunchFolderAsync(IStorageFolder folder)");
+#endif
 	}
 #endif
 #if __ANDROID__ || __IOS__ || __TVOS__ || __WASM__ || __SKIA__ || __NETSTD_REFERENCE__
 	[global::Uno.NotImplemented("__ANDROID__", "__IOS__", "__TVOS__", "__WASM__", "__SKIA__", "__NETSTD_REFERENCE__")]
 	public static global::Windows.Foundation.IAsyncOperation<bool> LaunchFolderAsync(global::Windows.Storage.IStorageFolder folder, global::Windows.System.FolderLauncherOptions options)
 	{
+#if __SKIA__
+		return global::System.WindowsRuntimeSystemExtensions.AsAsyncOperation(LaunchFolderPlatformAsync(folder, options));
+#else
 		throw global::Windows.Foundation.Metadata.ApiInformation.CreateNotImplementedException("Windows.System.Launcher", "LaunchFolderAsync(IStorageFolder folder, FolderLauncherOptions options)");
+#endif
 	}
 #endif
 #if __ANDROID__ || __IOS__ || __TVOS__ || __WASM__ || __SKIA__ || __NETSTD_REFERENCE__

@@ -2,12 +2,14 @@
 
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Threading.Tasks;
 
 using Uno.Extensions;
 using Uno.Extensions.System;
 using Uno.Foundation.Extensibility;
 using Uno.Foundation.Logging;
+using Windows.Storage;
 
 namespace Windows.System
 {
@@ -29,6 +31,43 @@ namespace Windows.System
 				return await _launcherExtension.Value.LaunchUriAsync(uri);
 			}
 			return await LaunchUriFallbackAsync(uri);
+		}
+
+		internal static Task<bool> LaunchFolderPlatformAsync(IStorageFolder folder, FolderLauncherOptions? options)
+		{
+			if (folder is not StorageFolder storageFolder || string.IsNullOrWhiteSpace(storageFolder.Path))
+			{
+				return Task.FromResult(false);
+			}
+
+			var path = storageFolder.Path;
+			if (!Directory.Exists(path))
+			{
+				return Task.FromResult(false);
+			}
+
+			try
+			{
+				// xdg-open is the freedesktop entry point for opening a folder in the user's
+				// file manager. FolderLauncherOptions.ItemsToSelect has no direct xdg-open
+				// equivalent; open the containing folder instead.
+				var processStartInfo = new ProcessStartInfo("xdg-open")
+				{
+					UseShellExecute = false,
+				};
+				processStartInfo.ArgumentList.Add(path);
+
+				using var process = new Process { StartInfo = processStartInfo };
+				return Task.FromResult(process.Start());
+			}
+			catch (Exception ex)
+			{
+				if (typeof(Launcher).Log().IsEnabled(LogLevel.Error))
+				{
+					typeof(Launcher).Log().LogError($"Could not launch folder '{path}' - {ex}");
+				}
+				return Task.FromResult(false);
+			}
 		}
 
 		private static Task<bool> LaunchUriFallbackAsync(Uri uri)
