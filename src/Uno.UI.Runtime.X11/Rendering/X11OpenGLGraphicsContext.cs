@@ -19,8 +19,6 @@ internal sealed class X11OpenGLGraphicsContext : ISwapChain, IGLDeviceContext, I
 
 	private readonly X11Window _x11Window;
 	private X11GLRenderTarget? _target;
-	private IntPtr _externalPbuffer;
-	private bool _externalPbufferFailed;
 	// The GLX context can be current on one thread at a time. The compositor uses it on X11RenderThread from
 	// AcquireRenderTarget through Present; an external renderer (SKCanvasElement's paint hook) uses it on the UI
 	// thread inside MakeCurrent(). Both sides hold this lock for the whole bind..release span, so a paint-time
@@ -113,7 +111,13 @@ internal sealed class X11OpenGLGraphicsContext : ISwapChain, IGLDeviceContext, I
 			IntPtr previousDrawable = GlxInterface.glXGetCurrentDrawable();
 			using (X11Helper.XLock(_x11Window.Display))
 			{
-				MakeCurrentExternal();
+				// Bind the window drawable, the same one the compositor renders and swaps. A private offscreen
+				// drawable (e.g. a pbuffer) here is the trigger for intermittent whole-window blank frames on the
+				// NVIDIA GLX + XWayland path: after the UI thread briefly makes the shared context current on
+				// another drawable, the next glXSwapBuffers can present an empty back buffer. The window's default
+				// framebuffer is complete for this context (same FBConfig as the context), so the external renderer
+				// can probe and draw against it directly.
+				MakeCurrentRaw();
 			}
 
 			return Disposable.Create(() =>
@@ -134,86 +138,6 @@ internal sealed class X11OpenGLGraphicsContext : ISwapChain, IGLDeviceContext, I
 			Monitor.Exit(_glOwnerLock);
 			throw;
 		}
-	}
-
-	/// <summary>
-	/// Binds a pbuffer instead of the window. The window's default framebuffer is not a complete FBO for a
-	/// context created from another visual — which is exactly what a foreign GL consumer (an external video
-	/// renderer) probes first, so it silently falls back to a degraded path. A pbuffer is always complete.
-	/// </summary>
-	private void MakeCurrentExternal()
-	{
-		IntPtr pbuffer = EnsureExternalPbuffer();
-		if (pbuffer != IntPtr.Zero && GlxInterface.glXMakeCurrent(_x11Window.Display, pbuffer, _x11Window.glXInfo!.Value.context))
-		{
-			return;
-		}
-
-		MakeCurrentRaw();
-	}
-
-	private IntPtr EnsureExternalPbuffer()
-	{
-		if (_externalPbuffer != IntPtr.Zero || _externalPbufferFailed)
-		{
-			return _externalPbuffer;
-		}
-
-		IntPtr display = _x11Window.Display;
-		int[] attribs = new int[]
-		{
-			GlxConsts.GLX_DRAWABLE_TYPE, GlxConsts.GLX_PBUFFER_BIT,
-			GlxConsts.GLX_RED_SIZE, 8,
-			GlxConsts.GLX_GREEN_SIZE, 8,
-			GlxConsts.GLX_BLUE_SIZE, 8,
-			GlxConsts.GLX_ALPHA_SIZE, 8,
-			(int)X11Helper.None,
-		};
-
-		unsafe
-		{
-			IntPtr* fbConfigs = GlxInterface.glXChooseFBConfig(display, XLib.XDefaultScreen(display), attribs, out int count);
-			if (fbConfigs == null || count == 0)
-			{
-				_externalPbufferFailed = true;
-				this.LogError()?.Error("glXChooseFBConfig found no pbuffer-capable config for the external GL consumer.");
-				return IntPtr.Zero;
-			}
-
-			try
-			{
-				// The pbuffer has to belong to the same FBConfig family as the context: glXMakeCurrent silently
-				// fails for a mismatched one, and then the external consumer sees no current context at all.
-				for (int i = 0; i < count && _externalPbuffer == IntPtr.Zero; i++)
-				{
-					IntPtr pbuffer = GlxInterface.glXCreatePbuffer(display, fbConfigs[i], new[] { (int)X11Helper.None });
-					if (pbuffer == IntPtr.Zero)
-					{
-						continue;
-					}
-
-					if (GlxInterface.glXMakeCurrent(display, pbuffer, _x11Window.glXInfo!.Value.context))
-					{
-						_externalPbuffer = pbuffer;
-						break;
-					}
-
-					_ = GlxInterface.glXDestroyPbuffer(display, pbuffer);
-				}
-			}
-			finally
-			{
-				_ = XLib.XFree((IntPtr)fbConfigs);
-			}
-		}
-
-		if (_externalPbuffer == IntPtr.Zero)
-		{
-			_externalPbufferFailed = true;
-			this.LogError()?.Error("glXCreatePbuffer produced no drawable that this context accepts.");
-		}
-
-		return _externalPbuffer;
 	}
 
 	private void MakeCurrentRaw()
